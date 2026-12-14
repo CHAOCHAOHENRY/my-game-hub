@@ -2646,7 +2646,7 @@ function getAllPlaysFull(hand) {
     });
 
     _allPlaysCache.set(key, result);
-    if (_allPlaysCache.size > 300) _allPlaysCache.clear();
+    if (_allPlaysCache.size > 3000) _allPlaysCache.clear();
     return result;
 }
 
@@ -2690,6 +2690,67 @@ function unkByRankOf(g, name) {
         });
     }
     return _unkCache.byRank;
+}
+
+// 记牌器判断：外面未露面的牌能否压过这手牌（p 为 analyze 结果）。
+// 单张/对子/三条/金刚/同花顺做精确判断；顺子/同花/葫芦组合太复杂，
+// 保守当成"可被压"，不给必大牌奖励，宁可不加错分。
+function beatableByUnknown(g, name, p) {
+    if (!p) return true;
+    if (p.type === 'straight' || p.type === 'flush' || p.type === 'full') return true;
+    var unk = getUnknownCards(g, name);
+    var byRank = {}, bySuitRank = {};
+    unk.forEach(function(c){
+        var r = c.slice(1), s = c[0];
+        (byRank[r] = byRank[r] || []).push(c);
+        (bySuitRank[s] = bySuitRank[s] || {})[r] = 1;
+    });
+    function sfPossible() {
+        for (var s in bySuitRank) {
+            for (var i = 0; i < STRAIGHT_TABLE.length; i++) {
+                if (STRAIGHT_TABLE[i].every(function(r){ return bySuitRank[s][r]; })) return true;
+            }
+        }
+        return false;
+    }
+    var r, rv;
+    if (p.type === 'single') {
+        for (var i = 0; i < unk.length; i++) if (strength(unk[i]) > p.key) return true;
+        return false;
+    }
+    if (p.type === 'pair') {
+        for (r in byRank) {
+            if (byRank[r].length < 2) continue;
+            rv = RANK_VAL[r];
+            if (rv > p.key) return true;
+            if (rv === p.key) {
+                var mx = 0;
+                byRank[r].forEach(function(c){ var sv = SUIT_VAL[c[0]]; if (sv > mx) mx = sv; });
+                if (mx > SUIT_VAL[p.s]) return true;
+            }
+        }
+        return false;
+    }
+    if (p.type === 'triple') {
+        for (r in byRank) if (byRank[r].length >= 3 && RANK_VAL[r] > p.key) return true;
+        return false;
+    }
+    if (p.type === 'bomb') {
+        for (r in byRank) if (byRank[r].length >= 4 && RANK_VAL[r] > p.key) return true;
+        return sfPossible();
+    }
+    if (p.type === 'sf') {
+        for (var s in bySuitRank) {
+            for (var j = 0; j < STRAIGHT_TABLE.length; j++) {
+                var seq = STRAIGHT_TABLE[j];
+                if (!seq.every(function(rr){ return bySuitRank[s][rr]; })) continue;
+                var tv = RANK_VAL[seq[seq.length - 1]];
+                if (tv > p.key || (tv === p.key && SUIT_VAL[s] > SUIT_VAL[p.s])) return true;
+            }
+        }
+        return false;
+    }
+    return true;
 }
 
 // 记牌器：某个座位最近一次动作是“不出”时，记录他放弃压的牌型。
@@ -2846,11 +2907,11 @@ function estimateHandCount(cards) {
 }
 
 
-// ≤9 张牌用穷举+记忆化算真实最小手数；超过 9 张退回贪心估算（实测贪心会高估约 4%）
+// ≤11 张牌用穷举+记忆化算真实最小手数；超过 11 张退回贪心估算（实测贪心会高估约 4%）
 var _exactHandMemo = new Map();
 function handCount(cards) {
     if (!cards || cards.length === 0) return 0;
-    if (cards.length > 9) return estimateHandCount(cards);
+    if (cards.length > 11) return estimateHandCount(cards);
     // 同花/同花顺需要 5 张同花色；没有 5 张同花时手数只取决于点数组合，
     // 用点数做键让不同花色的同类候选共享缓存，省掉大量重复穷举。
     var suitCnt = {}, maxSuit = 0;
@@ -2988,11 +3049,13 @@ function scoreCandidate(g, name, cards, base, isLead) {
         ukTotal += ukByRank[rk];
         if (RANK_VAL[rk] > keyRank) ukHigher += ukByRank[rk];
     }
+    // 必大牌：记牌器确认外面没有任何牌能压过这手（含同点数比花色）
+    var boss = !beatableByUnknown(g, name, p);
 
     // ⑥ 对手只剩 1 张：绝不首出他压得动的单张（放人跑 = 直接丢分）
     if (oppMin <= 1) {
         if (p.type === 'single') {
-            if (ukHigher === 0) score += 900;
+            if (boss) score += 1500;
             else if (isLead) {
                 // 2v2 有队友兜底，先把只剩 1 张的对手卡死更划算，出的单张越小罚得越重；
                 // 1v3 只做均匀重罚，先出哪张交给下面的点数项决定。
@@ -3052,9 +3115,15 @@ function scoreCandidate(g, name, cards, base, isLead) {
         if (keyRank < RANK_VAL['9'] && myBigLeft > 0) score += 200;
     }
 
-    // ⑩ 旧版这里对“出的牌已是场上最大”加 400 分，结果电脑会拿 3/2/A 去
-    // 顶掉一张小牌，把最大的牌提前花光。跟牌的最小可压偏好（③）已经够用，
-    // 所以这条奖励取消。
+    // ⑩ 必大牌（记牌器精确版）：旧版无脑给"场上最大"加 400 分，电脑会拿大牌
+    // 提前花光，所以取消过。现在用记牌器确认外面真的压不动才奖励：
+    // 跟牌时打出必大牌 = 稳拿牌权；首出且对手快跑完 = 安全击杀。
+    // 开局中盘首出、或队友剩 1 张等喂牌时不加分，不干扰已调好的保留/喂牌权重。
+    if (boss) {
+        if (!isLead) score += 1000;
+        else if (oppMin <= 2 && mateMin !== 1 &&
+                 (p.type === 'single' || p.type === 'pair' || p.type === 'triple')) score += 2500;
+    }
 
     // ⑪ 拦地主：对手快跑完时，抢牌权比省牌、保大牌更重要。
     // 旧版只按手数算，农民会宁可过牌保住牌型，也不肯用 2/3 去压地主的单张，
@@ -3112,9 +3181,24 @@ function pickTopK(scored) {
 /* ============ 残局精确求解（单机 AI 也掌握全部手牌，直接搜到终局） ============ */
 // 与联机版同一套 minimax + alpha-beta：残局分支有限，按真实计分选最优；
 // 中局分支太多，超出节点预算就回退启发式评分。
-var EG_MAX_CARDS = 13;
-var EG_NODE_BUDGET = 15000;
+var EG_MAX_CARDS = 16;
+var EG_NODE_BUDGET = 120000;
+var EG_TIME_MS = 250;   // 单次搜索的时间上限，超时保留根节点已搜完的最优解
 var _egBudgetEx = {};
+
+// 走法排序：能一手出完的最先试，其次甩牌多的、点数大的。
+// 好的走法先搜能让 alpha-beta 更早剪枝，同样预算下搜得更深更全。
+function _egMovePri(cs, handLen) {
+    var mx = 0;
+    for (var i = 0; i < cs.length; i++) {
+        var sv = strength(cs[i]);
+        if (sv > mx) mx = sv;
+    }
+    return (cs.length === handLen ? 1000000 : 0) + cs.length * 1000 + mx;
+}
+function _egOrderPlays(plays, handLen) {
+    return plays.slice().sort(function(a, b){ return _egMovePri(b, handLen) - _egMovePri(a, handLen); });
+}
 
 var _egAnaCache = new Map();
 function _egAna(cards) {
@@ -3187,9 +3271,12 @@ function endgameBestMoveSolo(g, name) {
     var maxTurn = players.map(function(p){ return get_team_solo(g, p, hero) === heroTeam; });
     var memo = new Map();
     var nodes = 0;
+    var deadline = Date.now() + EG_TIME_MS;
+    var rootBestVal = null, rootBestMove = null;
 
-    function search(hands, turn, curCards, passCount, leader, rankings, alpha, beta) {
+    function search(hands, turn, curCards, passCount, leader, rankings, alpha, beta, isRoot) {
         if (++nodes > EG_NODE_BUDGET) throw _egBudgetEx;
+        if ((nodes & 1023) === 0 && Date.now() > deadline) throw _egBudgetEx;
         var key = hands.map(function(h){ return h.join(','); }).join('|') + '#' + turn + '#' +
                   (curCards ? curCards.join(',') : '') + '#' + passCount + '#' + leader + '#' +
                   rankings.join(',');
@@ -3202,6 +3289,7 @@ function endgameBestMoveSolo(g, name) {
         if (base) {
             plays = plays.filter(function(cs){ return can_beat(_egAna(cs), base); });
         }
+        plays = _egOrderPlays(plays, hand.length);
         var maximizing = maxTurn[turn];
         var bestVal = null, bestMove = null, cutoff = false;
 
@@ -3212,6 +3300,8 @@ function endgameBestMoveSolo(g, name) {
             if (maximizing) { if (bestVal > alpha) alpha = bestVal; }
             else { if (bestVal < beta) beta = bestVal; }
             if (alpha >= beta) cutoff = true;
+            // 根节点每搜完一个走法就记下来：超预算时不至于空手而归
+            if (isRoot) { rootBestVal = bestVal; rootBestMove = bestMove; }
         }
 
         for (var pi = 0; pi < plays.length; pi++) {
@@ -3270,10 +3360,12 @@ function endgameBestMoveSolo(g, name) {
     var curCards = cur ? cur.cards.slice().sort() : null;
     try {
         var r = search(startHands, g.turn, curCards, g.pass_count || 0,
-                       g.trick_leader || 0, (g.rankings || []).slice(), -1e18, 1e18);
+                       g.trick_leader || 0, (g.rankings || []).slice(), -1e18, 1e18, true);
         if (r[0] === null) return null;
         return { found: true, cards: r[1] };
     } catch (e) {
+        // 超预算/超时：根节点走法已按启发式排序，返回已搜完部分里的最优解
+        if (rootBestVal !== null) return { found: true, cards: rootBestMove };
         return null;
     }
 }
