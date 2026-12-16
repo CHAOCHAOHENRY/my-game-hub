@@ -3000,7 +3000,8 @@ function scoreCandidate(g, name, cards, base, isLead) {
     var keyRank = RANK_VAL[maxCard.slice(1)];
 
     // ① 基础：出完后的剩余手数（最关键，权重拉大）+ 一手甩掉的张数
-    var score = -handCount(remain) * 1000;
+    var remainHands = handCount(remain);
+    var score = -remainHands * 1000;
     score += cards.length * ((p.type === 'bomb' || p.type === 'sf') ? 5 : AI_LEN_BONUS);
 
     // ② 大牌保留：手里还有小牌时，别先把 A/2/3 的单张 / 对子 / 三条甩掉。
@@ -3044,6 +3045,23 @@ function scoreCandidate(g, name, cards, base, isLead) {
         if (remain.length <= 5 || oppMin <= 4) score += 800;
         else if (remain.length <= 9 || oppMin <= 6) score -= 800;
         else score -= 6000;
+    }
+
+    // ⑤¼ 大葫芦首出保留：葫芦是 5 张牌型里仅次于炸弹/同花顺的控牌，三条 3 的葫芦
+    // 外面只有炸弹/同花顺压得住。开局中盘领出等于白扔一张王牌（应留着压对手的
+    // 顺子/同花/小葫芦，抢回牌权喂队友或收尾）；对手快跑完或出完这手就剩最后 1 手时
+    // 才值得领出抢权。用 p.key（三条点数）判定，不能用 keyRank（最大单牌可能来自
+    // 对子，如 666+33 的 keyRank 是 3 不是 6）。
+    if (p.type === 'full' && isLead) {
+        var fullRank = p.key;
+        var bigFull = fullRank >= RANK_VAL['K'];   // 三条 K/A/2/3 的大葫芦
+        if (oppMin <= 4 || remainHands <= 1) {
+            if (bigFull) score += 600;
+        } else if (bigFull) {
+            score -= (remain.length > 9 || oppMin > 6) ? 5200 : 4200;
+        } else if (fullRank >= RANK_VAL['Q']) {
+            score -= 2200;
+        }
     }
 
     // ⑤½ 记牌器：还没露面的牌按点数归档（⑥ 和 ⑩ 共用）
