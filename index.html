@@ -3122,8 +3122,18 @@ function scoreCandidate(g, name, cards, base, isLead) {
     // ⑩ 必大牌（记牌器精确版）：旧版无脑给"场上最大"加 400 分，电脑会拿大牌
     // 提前花光，所以取消过。现在用记牌器确认外面真的压不动才奖励：
     // 跟牌时打出必大牌 = 稳拿牌权；首出且对手快跑完 = 安全击杀。
-    // 开局中盘首出、或队友剩 1 张等喂牌时不加分，不干扰已调好的保留/喂牌权重。
-    if (boss) {
+    // 反过来：开局中盘（earlyGame：自己出完还剩 6 张以上、对手都还有 5 张以上）拿 A/2/3 的
+    // 单/对/三去压 ≤J 的小底牌都是浪费（不论是不是必大牌）：这次牌权不值一张关键控牌，
+    // 留着才能压对手的大牌、抢牌权后喂队友或收尾。这种情况扣分，逼它出小牌或过牌。
+    var wasteBigCard = false;
+    if (!isLead && base && earlyGame && keyRank >= RANK_VAL['A'] &&
+        (p.type === 'single' || p.type === 'pair' || p.type === 'triple')) {
+        var baseKeyRank = (base.type === 'single' || base.type === 'flush') ? RANK_VAL[base.r] : base.key;
+        if (baseKeyRank < RANK_VAL['Q']) wasteBigCard = true;
+    }
+    if (wasteBigCard) {
+        score -= 2600;
+    } else if (boss) {
         if (!isLead) score += 1000;
         else if (oppMin <= 2 && mateMin !== 1 &&
                  (p.type === 'single' || p.type === 'pair' || p.type === 'triple')) score += 2500;
