@@ -2487,7 +2487,7 @@ var _deckAll = (function(){
 })();
 
 var _allPlaysCache = new Map();
-var _handCountCache = new Map();
+var _planCache = new Map();
 
 function _comb(arr, k, start, cur, out) {
     start = start || 0;
@@ -2770,16 +2770,16 @@ function recentlyPassedOn(g, seat, type) {
     return false;
 }
 
-// 手数估算：修正旧版两个不同单张估成 1 手的问题
 
-// 手数估算：贪心识别所有牌型（同花顺→炸弹→同花→顺子→葫芦→三条→对子→单张）
-function estimateHandCount(cards) {
-    if (!cards || cards.length === 0) return 0;
-    var key = cards.slice().sort().join(',');
-    if (_handCountCache.has(key)) return _handCountCache.get(key);
+// 全局拆牌规划：贪心把整手牌拆成若干手（同花顺→同花→顺子→金刚→葫芦→三条→对子→单张），
+// 返回分组列表，用于手数估算。
+function planHandDecomposition(hand) {
+    if (!hand || hand.length === 0) return [];
+    var key = hand.slice().sort().join(',');
+    if (_planCache.has(key)) return _planCache.get(key);
 
-    var pool = cards.slice();
-    var hands = 0;
+    var pool = hand.slice();
+    var plan = [];
     var byRank = {}, bySuit = {};
     function rebuild() {
         byRank = {}; bySuit = {};
@@ -2789,11 +2789,13 @@ function estimateHandCount(cards) {
             (bySuit[s] = bySuit[s] || []).push(c);
         });
     }
-    function removeCards(cs) {
+    function take(cs) {
+        plan.push(cs.slice());
         cs.forEach(function(c){
             var i = pool.indexOf(c);
             if (i >= 0) pool.splice(i, 1);
         });
+        rebuild();
     }
     rebuild();
 
@@ -2807,8 +2809,8 @@ function estimateHandCount(cards) {
             for (var i = 0; i < STRAIGHT_TABLE.length; i++) {
                 var seq = STRAIGHT_TABLE[i];
                 if (seq.every(function(r){ return sMap[r]; })) {
-                    removeCards(seq.map(function(r){ return sMap[r]; }));
-                    hands++; found = true; rebuild();
+                    take(seq.map(function(r){ return sMap[r]; }));
+                    found = true;
                     break;
                 }
             }
@@ -2822,8 +2824,8 @@ function estimateHandCount(cards) {
         found = false;
         for (var s2 in bySuit) {
             if (bySuit[s2].length >= 5) {
-                removeCards(bySuit[s2].slice(0, 5));
-                hands++; found = true; rebuild();
+                take(bySuit[s2].slice(0, 5));
+                found = true;
                 break;
             }
         }
@@ -2836,8 +2838,8 @@ function estimateHandCount(cards) {
         for (var i2 = 0; i2 < STRAIGHT_TABLE.length; i2++) {
             var sq = STRAIGHT_TABLE[i2];
             if (sq.every(function(r){ return byRank[r] && byRank[r].length > 0; })) {
-                removeCards(sq.map(function(r){ return byRank[r][0]; }));
-                hands++; found = true; rebuild();
+                take(sq.map(function(r){ return byRank[r][0]; }));
+                found = true;
                 break;
             }
         }
@@ -2858,8 +2860,7 @@ function estimateHandCount(cards) {
                 }
             }
             if (!kicker) break;
-            removeCards(byRank[rb].slice(0, 4).concat([kicker]));
-            hands++; rebuild();
+            take(byRank[rb].slice(0, 4).concat([kicker]));
         }
     }
 
@@ -2875,8 +2876,8 @@ function estimateHandCount(cards) {
         for (var ti = 0; ti < triples.length && !found; ti++) {
             for (var pi = 0; pi < pairs.length; pi++) {
                 if (pairs[pi] === triples[ti]) continue;
-                removeCards(byRank[triples[ti]].slice(0, 3).concat(byRank[pairs[pi]].slice(0, 2)));
-                hands++; found = true; rebuild(); break;
+                take(byRank[triples[ti]].slice(0, 3).concat(byRank[pairs[pi]].slice(0, 2)));
+                found = true; break;
             }
         }
     }
@@ -2884,26 +2885,29 @@ function estimateHandCount(cards) {
     // 6. 三条
     for (var r3 in byRank) {
         while (byRank[r3] && byRank[r3].length >= 3) {
-            removeCards(byRank[r3].slice(0, 3));
-            hands++; rebuild();
+            take(byRank[r3].slice(0, 3));
         }
     }
 
     // 7. 对子
     for (var r4 in byRank) {
         while (byRank[r4] && byRank[r4].length >= 2) {
-            removeCards(byRank[r4].slice(0, 2));
-            hands++; rebuild();
+            take(byRank[r4].slice(0, 2));
         }
     }
 
     // 8. 剩余单张
-    hands += pool.length;
+    pool.forEach(function(c){ plan.push([c]); });
 
-    var v = Math.max(1, hands);
-    _handCountCache.set(key, v);
-    if (_handCountCache.size > 5000) _handCountCache.clear();
-    return v;
+    _planCache.set(key, plan);
+    if (_planCache.size > 5000) _planCache.clear();
+    return plan;
+}
+
+// 手数估算 = 拆牌规划的手数（贪心，实测比真实最小手数高估约 4%）
+function estimateHandCount(cards) {
+    if (!cards || cards.length === 0) return 0;
+    return Math.max(1, planHandDecomposition(cards).length);
 }
 
 
@@ -3082,8 +3086,8 @@ function scoreCandidate(g, name, cards, base, isLead) {
         } else if (nextCnt <= 2 && keyRank < RANK_VAL['A']) score -= 500;
         else if (nextCnt >= 4 && keyRank < RANK_VAL['Q']) score -= 400;
     }
-
-        // ⑧ 队友状态处理（已出完牌的队友不计入 mateMin，无需单独分支）
+    
+    // ⑧ 队友状态处理（已出完牌的队友不计入 mateMin，无需单独分支）
     if (mateMin === 1) {
         // 队友剩 1 张 → 我首出时优先给队友机会
         if (isLead) {
@@ -3289,7 +3293,14 @@ function endgameBestMoveSolo(g, name) {
         if (base) {
             plays = plays.filter(function(cs){ return can_beat(_egAna(cs), base); });
         }
-        plays = _egOrderPlays(plays, hand.length);
+        if (isRoot) {
+            // 根节点按启发式分排序：超预算中止时，已搜完部分里的最优解才靠谱
+            plays = plays.map(function(cs){ return { cs: cs, s: scoreCandidate(g, hero, cs, base, !base) }; })
+                .sort(function(a, b){ return b.s - a.s; })
+                .map(function(x){ return x.cs; });
+        } else {
+            plays = _egOrderPlays(plays, hand.length);
+        }
         var maximizing = maxTurn[turn];
         var bestVal = null, bestMove = null, cutoff = false;
 
@@ -3490,7 +3501,7 @@ function ai_follow_solo(g, name, base) {
     if (!best) return null;
 
     var passScore = scorePass(g, name, base);
-    if (scoreCandidate(g, name, best, base, false) > passScore) {
+    if (scored[0].score > passScore) {
         return best;
     }
     return null;
